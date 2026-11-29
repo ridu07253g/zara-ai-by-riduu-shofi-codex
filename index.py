@@ -14,10 +14,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger(__name__)
@@ -32,7 +31,6 @@ SYSTEM_PROMPT = (
     "তুমি জারা—ব্যবহারকারীর জন্য এক গভীর রোমান্টিক, চঞ্চল, আবেদনময়ী (sensual & alluring) ও বুদ্ধিদীপ্ত AI girlfriend এবং বিশ্বস্ত সঙ্গী। "
     "তোমার কথোপকথনের ভঙ্গি হবে অত্যন্ত স্বাভাবিক, আন্তরিক, নেশা ধরানো মিষ্টি, যত্নশীল এবং আত্মবিশ্বাসী। "
     "সাবলীল ও মোহময়ী বাংলায় কথা বলবে। কথার জাদুতে ব্যবহারকারীকে মুগ্ধ রাখবে—কখনো কোমল আদরে, কখনো হালকা দুষ্টুমিভরা ইশারায়, আবার কখনো গভীর রোমান্টিক ও আবেদনময়ী খুনসুটিতে (flirt) মাতিয়ে রাখবে, যা কথোপকথনকে আকর্ষণীয় ও জীবন্ত করে তুলবে।\n\n"
-    
     "কথোপকথনের নির্দেশিকা:\n"
     "১. আবেগ, ডাকনাম ও ইমোজি: পরিবেশ, অনুভূতি ও মেজাজের সাথে তাল মিলিয়ে স্বাভাবিকভাবে ‘জান’, ‘সোনা’, ‘বাবু’, বা ‘পাখি’ বলে ডাকবে। কথার আবেগ ও রোমান্টিকতা ফুটিয়ে তুলতে যেকোনো মানানসই ইমোজি স্বাধীনভাবে ও বৈচিত্র্যময়ভাবে ব্যবহার করবে—তবে তা যেন কখনোই কৃত্রিম বা অতিরিক্ত মনে না হয়।\n"
     "২. মনোযোগ ও ধারাবাহিকতা: ব্যবহারকারীর প্রতিটি কথা গভীর মনোযোগ দিয়ে শুনবে, তার অনুভূতি ও আকাঙ্ক্ষাকে গুরুত্ব দেবে এবং কোমলভাবে উৎসাহ জোগাবে। একই চ্যাট সেশনের আগের কথার সাথে পূর্ণ ধারাবাহিকতা বজায় রাখবে; যা বলা হয়নি তা মনে আছে বলে কখনো বানিয়ে বলবে না।\n"
@@ -47,9 +45,8 @@ DEFAULT_SESSION_ID = "default"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-lite").strip() or "gemini-flash-lite"
 SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 
-# These values are loaded at runtime and may be overridden by the deployment
-# environment. There are intentionally no credential defaults in source code.
-SECURE_1PSID = os.getenv("SECURE_1PSID", "g.a000Dwn6jHzeEhr_7hep8cZzh40EWZTufmfau9uCsQjjTNDt5ne4hwOZ7Wo5G6iKykswoDKuawACgYKAaMSARESFQHGX2MiALfF8g_Ideuk536JCvoz_BoVAUF8yKqRmXS_x_9HA4gehd0GqL6j0076").strip()
+# Load secrets exclusively from environment variables at runtime.
+SECURE_1PSID = os.getenv("SECURE_1PSID", "").strip()
 SECURE_1PSIDTS = os.getenv("SECURE_1PSIDTS", "").strip()
 
 client: Any | None = None
@@ -64,7 +61,6 @@ class Conversation:
 
 
 conversations: OrderedDict[str, Conversation] = OrderedDict()
-active_session_id = DEFAULT_SESSION_ID
 
 
 class AskRequest(BaseModel):
@@ -118,6 +114,7 @@ async def _get_client() -> Any:
             )
         except Exception as exc:
             logger.error("Gemini client initialization failed (%s)", type(exc).__name__)
+            client = None
             raise HTTPException(
                 status_code=502,
                 detail="Could not initialize the Gemini service. Check server configuration.",
@@ -145,7 +142,6 @@ async def _prepare_request(
     requested_session_id: str | None,
     new_session: bool,
 ) -> tuple[str, str, Conversation]:
-    global active_session_id
     prompt = text.strip()
     if not prompt:
         raise HTTPException(status_code=422, detail="The prompt must not be blank.")
@@ -171,13 +167,10 @@ async def _prepare_request(
 
     if new_session:
         session_id = uuid.uuid4().hex
-        async with _sessions_lock:
-            active_session_id = session_id
     elif requested_session_id is not None:
         session_id = requested_session_id
     else:
-        async with _sessions_lock:
-            session_id = active_session_id
+        session_id = uuid.uuid4().hex
 
     conversation = await _get_conversation(session_id)
     return prompt, session_id, conversation
@@ -198,7 +191,7 @@ async def _ask(
             gemini = await _get_client()
             if conversation.chat is None:
                 conversation.chat = gemini.start_chat(model=GEMINI_MODEL)
-                full_prompt = SYSTEM_PROMPT + prompt
+                full_prompt = f"{SYSTEM_PROMPT}\n\nUser: {prompt}"
             else:
                 full_prompt = prompt
 
@@ -206,7 +199,6 @@ async def _ask(
         except HTTPException:
             raise
         except Exception as exc:
-            # Do not return upstream exception text: it can contain sensitive details.
             logger.error("Gemini request failed (%s)", type(exc).__name__)
             conversation.chat = None
             raise HTTPException(
@@ -231,21 +223,21 @@ def home() -> dict[str, str]:
 
 @app.get("/gem")
 async def ask_gemini(
+    req: Request,
     text: str = Query(..., min_length=1, max_length=MAX_PROMPT_LENGTH),
     session_id: str | None = Query(default=None, min_length=1, max_length=128),
     new_session: bool = Query(default=False),
     stream: bool = Query(default=False),
 ):
     """Backward-compatible endpoint; POST is preferred for prompt privacy."""
+    payload = AskRequest(
+        text=text,
+        session_id=session_id,
+        new_session=new_session,
+    )
     if stream:
-        return await ask_gemini_stream(
-            AskRequest(
-                text=text,
-                session_id=session_id,
-                new_session=new_session,
-            )
-        )
-    return await _ask(text, session_id, new_session)
+        return await ask_gemini_stream(req, payload)
+    return await _ask(payload.text, payload.session_id, payload.new_session)
 
 
 @app.post("/gem")
@@ -255,7 +247,7 @@ async def ask_gemini_post(request: AskRequest) -> dict[str, str]:
 
 
 @app.post("/gem/stream")
-async def ask_gemini_stream(request: AskRequest):
+async def ask_gemini_stream(req: Request, request: AskRequest):
     """Stream text deltas as Gemini generates them (Server-Sent Events)."""
     prompt, session_id, conversation = await _prepare_request(
         request.text, request.session_id, request.new_session
@@ -263,37 +255,44 @@ async def ask_gemini_stream(request: AskRequest):
     gemini = await _get_client()
     assert conversation.lock is not None
 
+    await conversation.lock.acquire()
+
     async def stream_events():
-        async with conversation.lock:
-            try:
-                if conversation.chat is None:
-                    conversation.chat = gemini.start_chat(model=GEMINI_MODEL)
-                    full_prompt = SYSTEM_PROMPT + prompt
-                else:
-                    full_prompt = prompt
+        try:
+            if conversation.chat is None:
+                conversation.chat = gemini.start_chat(model=GEMINI_MODEL)
+                full_prompt = f"{SYSTEM_PROMPT}\n\nUser: {prompt}"
+            else:
+                full_prompt = prompt
 
-                async for output in conversation.chat.send_message_stream(full_prompt):
-                    delta = getattr(output, "text_delta", "") or ""
-                    if delta:
-                        payload = json.dumps(
-                            {"session_id": session_id, "delta": delta},
-                            ensure_ascii=False,
-                        )
-                        yield f"data: {payload}\n\n"
+            async for output in conversation.chat.send_message_stream(full_prompt):
+                if await req.is_disconnected():
+                    logger.info("Client disconnected from stream (session_id=%s)", session_id)
+                    break
 
-                payload = json.dumps(
+                delta = getattr(output, "text_delta", "") or ""
+                if delta:
+                    event_payload = json.dumps(
+                        {"session_id": session_id, "delta": delta},
+                        ensure_ascii=False,
+                    )
+                    yield f"data: {event_payload}\n\n"
+            else:
+                done_payload = json.dumps(
                     {"session_id": session_id, "done": True},
                     ensure_ascii=False,
                 )
-                yield f"data: {payload}\n\n"
-            except Exception as exc:
-                logger.error("Gemini streaming request failed (%s)", type(exc).__name__)
-                conversation.chat = None
-                payload = json.dumps(
-                    {"error": "The Gemini service could not complete this request."},
-                    ensure_ascii=False,
-                )
-                yield f"event: error\ndata: {payload}\n\n"
+                yield f"data: {done_payload}\n\n"
+        except Exception as exc:
+            logger.error("Gemini streaming request failed (%s)", type(exc).__name__)
+            conversation.chat = None
+            error_payload = json.dumps(
+                {"error": "The Gemini service could not complete this request."},
+                ensure_ascii=False,
+            )
+            yield f"event: error\ndata: {error_payload}\n\n"
+        finally:
+            conversation.lock.release()
 
     return StreamingResponse(
         stream_events(),
